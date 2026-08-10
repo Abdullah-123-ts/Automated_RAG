@@ -6,10 +6,10 @@ from fuzzywuzzy import fuzz
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-
+ 
 from openpyxl import load_workbook
 from concurrent.futures import ThreadPoolExecutor, as_completed
-
+ 
 # ---------------- NORMALIZE ----------------
 # ---------------- FIXED NORMALIZATION ----------------
 def normalize_text(text: str) -> str:
@@ -20,8 +20,8 @@ def normalize_text(text: str) -> str:
     text = re.sub(r"&", "and", text)
     text = re.sub(r"\s+", " ", text)
     return text
-
-
+ 
+ 
 # ---------------- FIXED FUZZY MATCH ----------------
 def fuzzy_exact_match(query: str, df: pd.DataFrame, threshold: int = 90):  # ✅ lowered threshold
     best_row = None
@@ -36,6 +36,7 @@ def fuzzy_exact_match(query: str, df: pd.DataFrame, threshold: int = 90):  # ✅
     if best_score >= threshold and best_row is not None:
         return {
             "activity": best_row.get("activity name"),
+            "activity_code": best_row.get("activity code"),  # ✅ ADDED
             "division": best_row.get("division"),
             "group": best_row.get("group"),
             "class": best_row.get("class"),
@@ -44,7 +45,7 @@ def fuzzy_exact_match(query: str, df: pd.DataFrame, threshold: int = 90):  # ✅
             "score": int(best_score),
         }
     return None
-
+ 
 # ---------------- JSON PARSING ----------------
 def parse_json_like(text: str):
     text = text.strip()
@@ -63,18 +64,18 @@ def parse_json_like(text: str):
             except Exception:
                 return {"llm_raw": text}
     return {"llm_raw": text}
-
-
+ 
+ 
 # ---------------- CONFIG ----------------
 load_dotenv()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-
+ 
 VECTOR_STORE_DIR = "vectorstores"
 os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
-
+ 
 SHEETS_ORDER = ["consolidated_sheet.xlsx"]
-
-
+ 
+ 
 # ---------------- LOAD SHEETS ----------------
 @st.cache_data
 def load_sheets():
@@ -82,19 +83,19 @@ def load_sheets():
     for sheet in SHEETS_ORDER:
         df = pd.read_excel(sheet, dtype=str)
         df.columns = [c.strip().lower() for c in df.columns]
-        required_cols = {"activity name", "class", "division", "group", "isic description"}
+        required_cols = {"activity name", "activity code", "class", "division", "group", "isic description"}  # ✅ ADDED activity code
         if not required_cols.issubset(set(df.columns)):
             raise ValueError(f"Sheet {sheet} must contain {required_cols}.")
         dataframes[sheet] = df
     return dataframes
-
-
+ 
+ 
 # ---------------- VECTOR STORE ----------------
 @st.cache_resource
-def load_or_create_vectorstore(sheet_name: str, df: pd.DataFrame, version: int = 2):
+def load_or_create_vectorstore(sheet_name: str, df: pd.DataFrame, version: int = 3):  # ✅ bumped version to force rebuild
     store_path = os.path.join(VECTOR_STORE_DIR, f"{sheet_name}_faiss")
     embeddings = OpenAIEmbeddings(openai_api_key=OPENAI_API_KEY)
-
+ 
     if os.path.exists(store_path):
         vectorstore = FAISS.load_local(store_path, embeddings, allow_dangerous_deserialization=True)
     else:
@@ -102,6 +103,7 @@ def load_or_create_vectorstore(sheet_name: str, df: pd.DataFrame, version: int =
             Document(
                 page_content=str(row["activity name"]),
                 metadata={
+                    "activity_code": str(row.get("activity code")),  # ✅ ADDED
                     "class": str(row.get("class")),
                     "division": str(row.get("division")),
                     "group": str(row.get("group")),
@@ -113,8 +115,8 @@ def load_or_create_vectorstore(sheet_name: str, df: pd.DataFrame, version: int =
         vectorstore = FAISS.from_documents(docs, embeddings)
         vectorstore.save_local(store_path)
     return vectorstore
-
-
+ 
+ 
 # ---------------- SEARCH LOGIC ----------------
 def search_activity(query: str, dataframes: dict, vectorstores: dict, use_llm: bool = False):
     # 1) Fuzzy exact match
@@ -123,7 +125,7 @@ def search_activity(query: str, dataframes: dict, vectorstores: dict, use_llm: b
         match = fuzzy_exact_match(query, df, threshold=95)
         if match:
             return {"source": sheet, "query": query, **match}
-
+ 
     # 2) Vector similarity search
     all_candidates = []
     for sheet in SHEETS_ORDER:
@@ -133,44 +135,46 @@ def search_activity(query: str, dataframes: dict, vectorstores: dict, use_llm: b
                 "query": query,
                 "sheet": sheet,
                 "activity": d.page_content,
+                "activity_code": d.metadata.get("activity_code"),  # ✅ ADDED
                 "division": d.metadata.get("division"),
                 "group": d.metadata.get("group"),
                 "class": d.metadata.get("class"),
                 "isic_description": d.metadata.get("isic_description"),
             })
-
+ 
     if not use_llm:
         if all_candidates:
             best = all_candidates[0]
             return {"query": query, "source": best["sheet"], **best,  "method": "Vector (fast mode)"}
-        return {"source": None, "activity": None, "class": None, "method": "No match"}
-
+        return {"source": None, "activity": None, "activity_code": None, "class": None, "method": "No match"}  # ✅ ADDED
+ 
     # 3) LLM refinement
     llm = ChatOpenAI(model="gpt-4o-mini", openai_api_key=OPENAI_API_KEY, temperature=0)
     prompt = f"""
     You are given:
     - A user query (business activity name).
-    - A list of candidate activities retrieved from a database (with sheet, activity, division, group, class, and isic_description).
-
+    - A list of candidate activities retrieved from a database (with sheet, activity, activity_code, division, group, class, and isic_description).
+ 
     Task:
     1. Pick the single best candidate ONLY from the list.
     2. Do not invent new activities. 
     3. Prefer semantic matches (e.g., "hydropanels" → "solar equipment trading").
     4. Return ONLY JSON with keys:
-       query, sheet, activity, division, group, class, isic_description, reason.
-
+       query, sheet, activity, activity_code, division, group, class, isic_description, reason.
+ 
     User query: "{query}"
-
+ 
     Candidates: {all_candidates}
     """
     response = llm.invoke(prompt)
     parsed = parse_json_like(response.content)
-
+ 
     if isinstance(parsed, dict) and "activity" in parsed:
         return {
             "query": query,
             "source": parsed.get("sheet"),
             "activity": parsed.get("activity"),
+            "activity_code": parsed.get("activity_code"),  # ✅ ADDED
             "division": parsed.get("division"),
             "group": parsed.get("group"),
             "class": parsed.get("class"),
@@ -179,19 +183,19 @@ def search_activity(query: str, dataframes: dict, vectorstores: dict, use_llm: b
             "reason": parsed.get("reason"),
             "llm_raw": response.content,
         }
-
-    return {"source": None, "activity": None, "class": None, "method": "No match", "llm_raw": response.content}
-
-
+ 
+    return {"source": None, "activity": None, "activity_code": None, "class": None, "method": "No match", "llm_raw": response.content}  # ✅ ADDED
+ 
+ 
 def search_multiple_activities(queries, dataframes, vectorstores, use_llm=True, progress_callback=None):
     results = [None] * len(queries)
-
+ 
     with ThreadPoolExecutor(max_workers=5) as executor:
         future_to_index = {
             executor.submit(search_activity, q.strip(), dataframes, vectorstores, use_llm): i
             for i, q in enumerate(queries) if q.strip()
         }
-
+ 
         for done, future in enumerate(as_completed(future_to_index)):
             idx = future_to_index[future]
             query = queries[idx]
@@ -199,69 +203,70 @@ def search_multiple_activities(queries, dataframes, vectorstores, use_llm=True, 
                 results[idx] = future.result()
             except Exception as e:
                 results[idx] = {"query": query, "error": str(e)}
-
+ 
             if progress_callback:
                 progress_callback(done + 1, len(queries))
-
+ 
     return results
-
-
+ 
+ 
 # ---------------- FIXED BATCH PROCESSOR ----------------
 def process_activities_with_rag(input_file, output_file, dataframes, vectorstores, use_llm=True, batch_size=10):
     df_in = pd.read_excel(input_file, dtype=str)
     if "activity name" not in df_in.columns:
         st.error("❌ The uploaded Excel file must contain a column named **'Activity Name'**.")
         st.stop()
-
+ 
     activities = df_in["activity name"].dropna().tolist()
-
+ 
     st.write(f"🔍 Found {len(activities)} activities to process.")
     progress_text = st.empty()
     progress_bar = st.progress(0)
-
+ 
     all_results = []
-
+ 
     for i in range(0, len(activities), batch_size):
         batch = activities[i:i + batch_size]
-
+ 
         def update_progress(done, total):
             percent = int(((i + done) / len(activities)) * 100)
             progress_bar.progress(percent)
             progress_text.text(f"Processing batch {i//batch_size + 1}: {i + done}/{len(activities)} done...")
-
+ 
         rag_results = search_multiple_activities(
             batch, dataframes, vectorstores, use_llm=use_llm, progress_callback=update_progress
         )
-
+ 
         clean_batch = [b.replace('\xa0', ' ').strip() for b in batch]
-
+ 
         for r in rag_results:
             r["query"] = r["query"].replace('\xa0', ' ').strip()
-
-
+ 
+ 
         # ✅ Preserve original query order
         # ordered_results = sorted(rag_results, key=lambda x: batch.index(x["query"]))
-
+ 
         ordered_results = sorted(
             rag_results,
             key=lambda x: clean_batch.index(x["query"]) if x["query"] in clean_batch else len(clean_batch)
         )
-
+ 
         all_results.extend(ordered_results)
-
+ 
         # st.success(f"✅ Finished batch {i//batch_size + 1} ({min(i + batch_size, len(activities))}/{len(activities)})")
-
+ 
     # ✅ Write final combined results in correct order
     final_df = pd.DataFrame([{
         "Activity Name": res.get("query"),
+        "Activity Code": res.get("activity_code"),  # ✅ ADDED
         "Division": res.get("division"),
         "Group": res.get("group"),
         "Class": res.get("class"),
         "ISIC Description": res.get("isic_description"),
     } for res in all_results])
-
+ 
     final_df.to_excel(output_file, index=False)
-
+ 
     progress_bar.progress(100)
     progress_text.text("✅ All batches completed!")
     st.write(f"📄 Results saved to `{output_file}`")
@@ -269,7 +274,7 @@ def process_activities_with_rag(input_file, output_file, dataframes, vectorstore
 def main():
     st.title("Activity Code Finder (RAG)")
     st.write("Search activity codes from consolidated sheets. Supports multiple activities or batch uploads.")
-
+ 
     # ✅ Restore previous processed file if session is reloaded
     if "output_file" in st.session_state and st.session_state.output_file and os.path.exists(st.session_state.output_file):
         st.success("✅ Previously processed file found. You can download it below.")
@@ -279,60 +284,59 @@ def main():
                 data=f,
                 file_name="isic_mapped_sheet.xlsx",
             )
-
+ 
     try:
         dataframes = load_sheets()
     except Exception as e:
         st.error(f"Failed to load sheets: {e}")
         return
-
+ 
     vectorstores = {sheet: load_or_create_vectorstore(sheet, df) for sheet, df in dataframes.items()}
-   
     # ---------------- UPDATE CONSOLIDATED SHEET ----------------
     st.sidebar.subheader("📁 Update Consolidated Sheet")
-
+ 
     new_sheet = st.sidebar.file_uploader("Upload new consolidated sheet (.xlsx)", type=["xlsx"])
-
+ 
     if new_sheet and st.sidebar.button("🔄 Replace and Rebuild"):
         try:
             # Remove old sheet
             old_path = "consolidated_sheet.xlsx"
             if os.path.exists(old_path):
                 os.remove(old_path)
-
+ 
             # Save new uploaded sheet
             with open(old_path, "wb") as f:
                 f.write(new_sheet.read())
-
+ 
             # Clear Streamlit cache
             st.cache_data.clear()
             st.cache_resource.clear()
-
+ 
             st.sidebar.success("✅ Sheet replaced and cache cleared.")
             st.sidebar.info("Rebuilding vector stores... please wait ⏳")
-
+ 
             # Progress elements
             progress_bar = st.sidebar.progress(0)
             progress_text = st.sidebar.empty()
-
+ 
             # Reload sheets and rebuild vectorstores
             dataframes = load_sheets()
             total = len(dataframes)
             vectorstores = {}
-
+ 
             for i, (sheet, df) in enumerate(dataframes.items(), 1):
                 vectorstores[sheet] = load_or_create_vectorstore(sheet, df)
                 percent = int((i / total) * 100)
                 progress_bar.progress(percent)
                 progress_text.text(f"Building vector store {i}/{total}...")
-
+ 
             progress_bar.progress(100)
             progress_text.text("✅ Rebuild complete!")
             st.sidebar.success("✅ Vector stores rebuilt successfully!")
-
+ 
         except Exception as e:
             st.sidebar.error(f"❌ Failed to rebuild: {e}")
-
+ 
     # Text search
     query = st.text_area("Enter one or multiple activities (each on a newline):")
     if st.button("Search") and query:
@@ -341,6 +345,7 @@ def main():
         for res in results:
             st.subheader(res.get("activity") or "No match")
             st.write("**Query:**", res.get("query"))
+            st.write("**Activity Code:**", res.get("activity_code"))  # ✅ ADDED
             st.write("**Division:**", res.get("division"))
             st.write("**Group:**", res.get("group"))
             st.write("**Class (Code):**", res.get("class"))
@@ -349,11 +354,11 @@ def main():
                 st.write("**Score:**", res.get("score"))
             if res.get("reason"):
                 st.write("**Reason:**", res.get("reason"))
-
+ 
     # File upload for batch
     st.subheader("📂 Batch Process Activities from Excel")
     uploaded = st.file_uploader("Upload Excel with a column named 'Activity Name'", type=["xlsx"])
-
+ 
     # Detect new file upload and clear previous session data
     if uploaded:
         if (
@@ -364,28 +369,28 @@ def main():
             st.session_state.output_file = None
             st.session_state.input_file = None
             st.info("📁 New file detected — previous data cleared.")
-
+ 
     # Process the uploaded file
     if uploaded and st.button("Process File"):
         input_file = f"uploaded_{uploaded.name}"
         with open(input_file, "wb") as f:
             f.write(uploaded.read())
-
+ 
         output_file = f"processed_{uploaded.name.replace('.xlsx', '')}_result.xlsx"
-
+ 
         # ✅ Ensure fresh output file each time
         if os.path.exists(output_file):
             os.remove(output_file)
-
+ 
         st.session_state.input_file = input_file
         st.session_state.output_file = output_file
-
+ 
         process_activities_with_rag(
             input_file, output_file, dataframes, vectorstores, use_llm=True
         )
-
+ 
         st.success("✅ Processing complete. Download your results below:")
-
+ 
     # Show download button if processed file exists (latest or restored from session)
     if st.session_state.get("output_file") and os.path.exists(st.session_state.output_file):
         with open(st.session_state.output_file, "rb") as f:
@@ -394,6 +399,7 @@ def main():
                 data=f,
                 file_name="isic_mapped_sheet.xlsx",
             )
-
+ 
 if __name__ == "__main__":
     main()
+  
