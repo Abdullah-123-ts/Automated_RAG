@@ -9,6 +9,7 @@ from langchain_core.documents import Document
  
 from openpyxl import load_workbook
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import shutil
  
 # ---------------- NORMALIZE ----------------
 # ---------------- FIXED NORMALIZATION ----------------
@@ -91,30 +92,103 @@ def load_sheets():
  
  
 # ---------------- VECTOR STORE ----------------
-@st.cache_resource
-def load_or_create_vectorstore(sheet_name: str, df: pd.DataFrame, version: int = 3):  # ✅ bumped version to force rebuild
+# ✅ Bump this whenever the metadata schema changes (e.g. new field added).
+# This is the actual fix: a version file on disk is compared against this
+# constant, and a mismatch forces a real rebuild instead of silently loading
+# a stale FAISS index that's missing the new field.
+VECTORSTORE_SCHEMA_VERSION = 3
+METADATA_FIELDS = ["activity_code", "class", "division", "group", "isic_description"]
+ 
+ 
+def _build_metadata(row: pd.Series) -> dict:
+    return {
+        "activity_code": str(row.get("activity code")),
+        "class": str(row.get("class")),
+        "division": str(row.get("division")),
+        "group": str(row.get("group")),
+        "isic_description": str(row.get("isic description")),
+    }
+ 
+ 
+def _vectorstore_paths(sheet_name: str):
     store_path = os.path.join(VECTOR_STORE_DIR, f"{sheet_name}_faiss")
+    version_path = store_path + ".version"
+    return store_path, version_path
+ 
+ 
+def _read_stored_version(version_path: str):
+    if os.path.exists(version_path):
+        try:
+            with open(version_path, "r") as f:
+                return int(f.read().strip())
+        except Exception:
+            return None
+    return None
+ 
+ 
+def _write_stored_version(version_path: str, version: int):
+    with open(version_path, "w") as f:
+        f.write(str(version))
+ 
+ 
+def _build_fresh_vectorstore(store_path: str, version_path: str, df: pd.DataFrame, embeddings):
+    docs = [
+        Document(
+            page_content=str(row["activity name"]),
+            metadata=_build_metadata(row),
+        )
+        for _, row in df.iterrows()
+    ]
+    vectorstore = FAISS.from_documents(docs, embeddings)
+    vectorstore.save_local(store_path)
+    _write_stored_version(version_path, VECTORSTORE_SCHEMA_VERSION)
+    return vectorstore
+ 
+ 
+@st.cache_resource
+def load_or_create_vectorstore(sheet_name: str, df: pd.DataFrame):
+    store_path, version_path = _vectorstore_paths(sheet_name)
     embeddings = OpenAIEmbeddings(openai_api_key=OPENAI_API_KEY)
  
-    if os.path.exists(store_path):
+    stored_version = _read_stored_version(version_path)
+    schema_is_current = stored_version == VECTORSTORE_SCHEMA_VERSION
+ 
+    if os.path.exists(store_path) and schema_is_current:
         vectorstore = FAISS.load_local(store_path, embeddings, allow_dangerous_deserialization=True)
-    else:
-        docs = [
-            Document(
-                page_content=str(row["activity name"]),
-                metadata={
-                    "activity_code": str(row.get("activity code")),  # ✅ ADDED
-                    "class": str(row.get("class")),
-                    "division": str(row.get("division")),
-                    "group": str(row.get("group")),
-                    "isic_description": str(row.get("isic description")),
-                },
-            )
-            for _, row in df.iterrows()
-        ]
-        vectorstore = FAISS.from_documents(docs, embeddings)
-        vectorstore.save_local(store_path)
-    return vectorstore
+ 
+        # ✅ Defensive check: even if the version file matches, verify the
+        # actual index really has the field populated (guards against a
+        # version file that was written but the index wasn't, or manual
+        # tampering). If any expected metadata field is missing on a sample
+        # doc, force a rebuild instead of silently returning null forever.
+        sample_docs = list(vectorstore.docstore._dict.values())[:5] if hasattr(vectorstore, "docstore") else []
+        metadata_ok = all(
+            all(field in d.metadata for field in METADATA_FIELDS)
+            for d in sample_docs
+        ) if sample_docs else True
+ 
+        if metadata_ok:
+            return vectorstore
+ 
+    # ✅ Either no index exists, the schema version is stale, or the
+    # metadata check failed — wipe and rebuild for real.
+    if os.path.exists(store_path):
+        shutil.rmtree(store_path, ignore_errors=True)
+    if os.path.exists(version_path):
+        os.remove(version_path)
+ 
+    return _build_fresh_vectorstore(store_path, version_path, df, embeddings)
+ 
+ 
+def force_rebuild_vectorstore(sheet_name: str, df: pd.DataFrame):
+    """Explicitly wipe and rebuild a vector store on disk, bypassing the cache."""
+    store_path, version_path = _vectorstore_paths(sheet_name)
+    if os.path.exists(store_path):
+        shutil.rmtree(store_path, ignore_errors=True)
+    if os.path.exists(version_path):
+        os.remove(version_path)
+    embeddings = OpenAIEmbeddings(openai_api_key=OPENAI_API_KEY)
+    return _build_fresh_vectorstore(store_path, version_path, df, embeddings)
  
  
 # ---------------- SEARCH LOGIC ----------------
@@ -312,20 +386,33 @@ def main():
             st.cache_data.clear()
             st.cache_resource.clear()
  
-            st.sidebar.success("✅ Sheet replaced and cache cleared.")
-            st.sidebar.info("Rebuilding vector stores... please wait ⏳")
+            # ✅ REAL FIX: clearing st.cache_resource above only clears
+            # Streamlit's in-memory reference to the vectorstore object —
+            # it does NOT delete the FAISS index folder saved on disk at
+            # vectorstores/<sheet>_faiss. Without wiping that folder,
+            # load_or_create_vectorstore() would just reload the same
+            # stale index again (missing new fields like activity_code).
+            # So we explicitly delete the whole vectorstores directory here.
+            if os.path.exists(VECTOR_STORE_DIR):
+                shutil.rmtree(VECTOR_STORE_DIR, ignore_errors=True)
+            os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
+ 
+            st.sidebar.success("✅ Sheet replaced, cache cleared, and old vector index deleted.")
+            st.sidebar.info("Rebuilding vector stores from scratch... please wait ⏳")
  
             # Progress elements
             progress_bar = st.sidebar.progress(0)
             progress_text = st.sidebar.empty()
  
-            # Reload sheets and rebuild vectorstores
+            # Reload sheets and force-rebuild vectorstores (folder is gone, so
+            # load_or_create_vectorstore will naturally rebuild fresh anyway,
+            # but we call force_rebuild_vectorstore explicitly for clarity/safety)
             dataframes = load_sheets()
             total = len(dataframes)
             vectorstores = {}
  
             for i, (sheet, df) in enumerate(dataframes.items(), 1):
-                vectorstores[sheet] = load_or_create_vectorstore(sheet, df)
+                vectorstores[sheet] = force_rebuild_vectorstore(sheet, df)
                 percent = int((i / total) * 100)
                 progress_bar.progress(percent)
                 progress_text.text(f"Building vector store {i}/{total}...")
@@ -336,6 +423,32 @@ def main():
  
         except Exception as e:
             st.sidebar.error(f"❌ Failed to rebuild: {e}")
+ 
+    # ✅ Standalone manual rebuild button — use this any time results look
+    # stale (e.g. a field like Activity Code returns null) without needing
+    # to re-upload the sheet. Directly wipes and rebuilds the FAISS index.
+    st.sidebar.markdown("---")
+    if st.sidebar.button("🧹 Force Rebuild Vector Store (fix stale/null fields)"):
+        try:
+            st.cache_data.clear()
+            st.cache_resource.clear()
+            progress_bar = st.sidebar.progress(0)
+            progress_text = st.sidebar.empty()
+ 
+            dataframes = load_sheets()
+            total = len(dataframes)
+            vectorstores = {}
+            for i, (sheet, df) in enumerate(dataframes.items(), 1):
+                vectorstores[sheet] = force_rebuild_vectorstore(sheet, df)
+                percent = int((i / total) * 100)
+                progress_bar.progress(percent)
+                progress_text.text(f"Rebuilding {i}/{total}...")
+ 
+            progress_bar.progress(100)
+            progress_text.text("✅ Force rebuild complete!")
+            st.sidebar.success("✅ Vector store fully rebuilt from current sheet.")
+        except Exception as e:
+            st.sidebar.error(f"❌ Force rebuild failed: {e}")
  
     # Text search
     query = st.text_area("Enter one or multiple activities (each on a newline):")
@@ -402,4 +515,4 @@ def main():
  
 if __name__ == "__main__":
     main()
-  
+    
