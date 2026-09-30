@@ -343,7 +343,7 @@ def process_activities_with_rag(input_file, output_file, dataframes, vectorstore
 def main():
     st.title("Activity Code Finder (RAG)")
     st.write("Search activity codes from consolidated sheets. Supports multiple activities or batch uploads.")
- 
+
     # ✅ Restore previous processed file if session is reloaded
     if "output_file" in st.session_state and st.session_state.output_file and os.path.exists(st.session_state.output_file):
         st.success("✅ Previously processed file found. You can download it below.")
@@ -353,72 +353,64 @@ def main():
                 data=f,
                 file_name="isic_mapped_sheet.xlsx",
             )
- 
+
+    # ---------------- UPDATE CONSOLIDATED SHEET ----------------
+    # Always render this first so users can replace a broken sheet even when
+    # load_sheets() fails (otherwise the early return hid this UI entirely).
+    st.sidebar.subheader("📁 Update Consolidated Sheet")
+    st.sidebar.caption(
+        "Required columns: Activity Name, Activity Code, Activity Description, ISIC Description, Jurisdiction"
+    )
+
+    new_sheet = st.sidebar.file_uploader("Upload new consolidated sheet (.xlsx)", type=["xlsx"])
+
+    if new_sheet and st.sidebar.button("🔄 Replace and Rebuild"):
+        try:
+            old_path = "consolidated_sheet.xlsx"
+            if os.path.exists(old_path):
+                os.remove(old_path)
+
+            with open(old_path, "wb") as f:
+                f.write(new_sheet.read())
+
+            st.cache_data.clear()
+            st.cache_resource.clear()
+
+            if os.path.exists(VECTOR_STORE_DIR):
+                shutil.rmtree(VECTOR_STORE_DIR, ignore_errors=True)
+            os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
+
+            st.sidebar.success("✅ Sheet replaced, cache cleared, and old vector index deleted.")
+            st.sidebar.info("Rebuilding vector stores from scratch... please wait ⏳")
+
+            progress_bar = st.sidebar.progress(0)
+            progress_text = st.sidebar.empty()
+
+            dataframes = load_sheets()
+            total = len(dataframes)
+            for i, (sheet, df) in enumerate(dataframes.items(), 1):
+                force_rebuild_vectorstore(sheet, df)
+                percent = int((i / total) * 100)
+                progress_bar.progress(percent)
+                progress_text.text(f"Building vector store {i}/{total}...")
+
+            progress_bar.progress(100)
+            progress_text.text("✅ Rebuild complete!")
+            st.sidebar.success("✅ Vector stores rebuilt successfully!")
+            st.rerun()
+
+        except Exception as e:
+            st.sidebar.error(f"❌ Failed to rebuild: {e}")
+
     try:
         dataframes = load_sheets()
     except Exception as e:
         st.error(f"Failed to load sheets: {e}")
+        st.info("Use the sidebar → **Update Consolidated Sheet** to upload a valid file, then click **Replace and Rebuild**.")
         return
- 
+
     vectorstores = {sheet: load_or_create_vectorstore(sheet, df) for sheet, df in dataframes.items()}
-    # ---------------- UPDATE CONSOLIDATED SHEET ----------------
-    st.sidebar.subheader("📁 Update Consolidated Sheet")
- 
-    new_sheet = st.sidebar.file_uploader("Upload new consolidated sheet (.xlsx)", type=["xlsx"])
- 
-    if new_sheet and st.sidebar.button("🔄 Replace and Rebuild"):
-        try:
-            # Remove old sheet
-            old_path = "consolidated_sheet.xlsx"
-            if os.path.exists(old_path):
-                os.remove(old_path)
- 
-            # Save new uploaded sheet
-            with open(old_path, "wb") as f:
-                f.write(new_sheet.read())
- 
-            # Clear Streamlit cache
-            st.cache_data.clear()
-            st.cache_resource.clear()
- 
-            # ✅ REAL FIX: clearing st.cache_resource above only clears
-            # Streamlit's in-memory reference to the vectorstore object —
-            # it does NOT delete the FAISS index folder saved on disk at
-            # vectorstores/<sheet>_faiss. Without wiping that folder,
-            # load_or_create_vectorstore() would just reload the same
-            # stale index again (missing new fields like activity_code).
-            # So we explicitly delete the whole vectorstores directory here.
-            if os.path.exists(VECTOR_STORE_DIR):
-                shutil.rmtree(VECTOR_STORE_DIR, ignore_errors=True)
-            os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
- 
-            st.sidebar.success("✅ Sheet replaced, cache cleared, and old vector index deleted.")
-            st.sidebar.info("Rebuilding vector stores from scratch... please wait ⏳")
- 
-            # Progress elements
-            progress_bar = st.sidebar.progress(0)
-            progress_text = st.sidebar.empty()
- 
-            # Reload sheets and force-rebuild vectorstores (folder is gone, so
-            # load_or_create_vectorstore will naturally rebuild fresh anyway,
-            # but we call force_rebuild_vectorstore explicitly for clarity/safety)
-            dataframes = load_sheets()
-            total = len(dataframes)
-            vectorstores = {}
- 
-            for i, (sheet, df) in enumerate(dataframes.items(), 1):
-                vectorstores[sheet] = force_rebuild_vectorstore(sheet, df)
-                percent = int((i / total) * 100)
-                progress_bar.progress(percent)
-                progress_text.text(f"Building vector store {i}/{total}...")
- 
-            progress_bar.progress(100)
-            progress_text.text("✅ Rebuild complete!")
-            st.sidebar.success("✅ Vector stores rebuilt successfully!")
- 
-        except Exception as e:
-            st.sidebar.error(f"❌ Failed to rebuild: {e}")
- 
+
     # ✅ Standalone manual rebuild button — use this any time results look
     # stale (e.g. a field like Activity Code returns null) without needing
     # to re-upload the sheet. Directly wipes and rebuilds the FAISS index.
@@ -429,7 +421,7 @@ def main():
             st.cache_resource.clear()
             progress_bar = st.sidebar.progress(0)
             progress_text = st.sidebar.empty()
- 
+
             dataframes = load_sheets()
             total = len(dataframes)
             vectorstores = {}
@@ -438,13 +430,13 @@ def main():
                 percent = int((i / total) * 100)
                 progress_bar.progress(percent)
                 progress_text.text(f"Rebuilding {i}/{total}...")
- 
+
             progress_bar.progress(100)
             progress_text.text("✅ Force rebuild complete!")
             st.sidebar.success("✅ Vector store fully rebuilt from current sheet.")
         except Exception as e:
             st.sidebar.error(f"❌ Force rebuild failed: {e}")
- 
+
     # Text search
     query = st.text_area("Enter one or multiple activities (each on a newline):")
     if st.button("Search") and query:
@@ -461,11 +453,11 @@ def main():
                 st.write("**Score:**", res.get("score"))
             if res.get("reason"):
                 st.write("**Reason:**", res.get("reason"))
- 
+
     # File upload for batch
     st.subheader("📂 Batch Process Activities from Excel")
     uploaded = st.file_uploader("Upload Excel with a column named 'Activity Name'", type=["xlsx"])
- 
+
     # Detect new file upload and clear previous session data
     if uploaded:
         if (
@@ -476,28 +468,28 @@ def main():
             st.session_state.output_file = None
             st.session_state.input_file = None
             st.info("📁 New file detected — previous data cleared.")
- 
+
     # Process the uploaded file
     if uploaded and st.button("Process File"):
         input_file = f"uploaded_{uploaded.name}"
         with open(input_file, "wb") as f:
             f.write(uploaded.read())
- 
+
         output_file = f"processed_{uploaded.name.replace('.xlsx', '')}_result.xlsx"
- 
+
         # ✅ Ensure fresh output file each time
         if os.path.exists(output_file):
             os.remove(output_file)
- 
+
         st.session_state.input_file = input_file
         st.session_state.output_file = output_file
- 
+
         process_activities_with_rag(
             input_file, output_file, dataframes, vectorstores, use_llm=True
         )
- 
+
         st.success("✅ Processing complete. Download your results below:")
- 
+
     # Show download button if processed file exists (latest or restored from session)
     if st.session_state.get("output_file") and os.path.exists(st.session_state.output_file):
         with open(st.session_state.output_file, "rb") as f:
@@ -506,7 +498,7 @@ def main():
                 data=f,
                 file_name="isic_mapped_sheet.xlsx",
             )
- 
+
 if __name__ == "__main__":
     main()
     
