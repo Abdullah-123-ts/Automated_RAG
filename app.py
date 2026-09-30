@@ -37,11 +37,10 @@ def fuzzy_exact_match(query: str, df: pd.DataFrame, threshold: int = 90):  # ✅
     if best_score >= threshold and best_row is not None:
         return {
             "activity": best_row.get("activity name"),
-            "activity_code": best_row.get("activity code"),  # ✅ ADDED
-            "division": best_row.get("division"),
-            "group": best_row.get("group"),
-            "class": best_row.get("class"),
+            "activity_code": best_row.get("activity code"),
+            "activity_description": best_row.get("activity description"),
             "isic_description": best_row.get("isic description"),
+            "jurisdiction": best_row.get("jurisdiction"),
             "method": f"Fuzzy Exact Match ({best_score}%)",
             "score": int(best_score),
         }
@@ -84,7 +83,7 @@ def load_sheets():
     for sheet in SHEETS_ORDER:
         df = pd.read_excel(sheet, dtype=str)
         df.columns = [c.strip().lower() for c in df.columns]
-        required_cols = {"activity name", "activity code", "class", "division", "group", "isic description"}  # ✅ ADDED activity code
+        required_cols = {"activity name", "activity code", "activity description", "isic description", "jurisdiction"}
         if not required_cols.issubset(set(df.columns)):
             raise ValueError(f"Sheet {sheet} must contain {required_cols}.")
         dataframes[sheet] = df
@@ -96,17 +95,16 @@ def load_sheets():
 # This is the actual fix: a version file on disk is compared against this
 # constant, and a mismatch forces a real rebuild instead of silently loading
 # a stale FAISS index that's missing the new field.
-VECTORSTORE_SCHEMA_VERSION = 3
-METADATA_FIELDS = ["activity_code", "class", "division", "group", "isic_description"]
- 
- 
+VECTORSTORE_SCHEMA_VERSION = 5
+METADATA_FIELDS = ["activity_code", "activity_description", "isic_description", "jurisdiction"]
+
+
 def _build_metadata(row: pd.Series) -> dict:
     return {
         "activity_code": str(row.get("activity code")),
-        "class": str(row.get("class")),
-        "division": str(row.get("division")),
-        "group": str(row.get("group")),
+        "activity_description": str(row.get("activity description")),
         "isic_description": str(row.get("isic description")),
+        "jurisdiction": str(row.get("jurisdiction")),
     }
  
  
@@ -209,56 +207,54 @@ def search_activity(query: str, dataframes: dict, vectorstores: dict, use_llm: b
                 "query": query,
                 "sheet": sheet,
                 "activity": d.page_content,
-                "activity_code": d.metadata.get("activity_code"),  # ✅ ADDED
-                "division": d.metadata.get("division"),
-                "group": d.metadata.get("group"),
-                "class": d.metadata.get("class"),
+                "activity_code": d.metadata.get("activity_code"),
+                "activity_description": d.metadata.get("activity_description"),
                 "isic_description": d.metadata.get("isic_description"),
+                "jurisdiction": d.metadata.get("jurisdiction"),
             })
- 
+
     if not use_llm:
         if all_candidates:
             best = all_candidates[0]
             return {"query": query, "source": best["sheet"], **best,  "method": "Vector (fast mode)"}
-        return {"source": None, "activity": None, "activity_code": None, "class": None, "method": "No match"}  # ✅ ADDED
- 
+        return {"source": None, "activity": None, "activity_code": None, "activity_description": None, "jurisdiction": None, "method": "No match"}
+
     # 3) LLM refinement
     llm = ChatOpenAI(model="gpt-4o-mini", openai_api_key=OPENAI_API_KEY, temperature=0)
     prompt = f"""
     You are given:
     - A user query (business activity name).
-    - A list of candidate activities retrieved from a database (with sheet, activity, activity_code, division, group, class, and isic_description).
- 
+    - A list of candidate activities retrieved from a database (with sheet, activity, activity_code, activity_description, isic_description, and jurisdiction).
+
     Task:
     1. Pick the single best candidate ONLY from the list.
     2. Do not invent new activities. 
     3. Prefer semantic matches (e.g., "hydropanels" → "solar equipment trading").
     4. Return ONLY JSON with keys:
-       query, sheet, activity, activity_code, division, group, class, isic_description, reason.
- 
+       query, sheet, activity, activity_code, activity_description, isic_description, jurisdiction, reason.
+
     User query: "{query}"
- 
+
     Candidates: {all_candidates}
     """
     response = llm.invoke(prompt)
     parsed = parse_json_like(response.content)
- 
+
     if isinstance(parsed, dict) and "activity" in parsed:
         return {
             "query": query,
             "source": parsed.get("sheet"),
             "activity": parsed.get("activity"),
-            "activity_code": parsed.get("activity_code"),  # ✅ ADDED
-            "division": parsed.get("division"),
-            "group": parsed.get("group"),
-            "class": parsed.get("class"),
+            "activity_code": parsed.get("activity_code"),
+            "activity_description": parsed.get("activity_description"),
             "isic_description": parsed.get("isic_description"),
+            "jurisdiction": parsed.get("jurisdiction"),
             "method": "Vector + LLM",
             "reason": parsed.get("reason"),
             "llm_raw": response.content,
         }
- 
-    return {"source": None, "activity": None, "activity_code": None, "class": None, "method": "No match", "llm_raw": response.content}  # ✅ ADDED
+
+    return {"source": None, "activity": None, "activity_code": None, "activity_description": None, "jurisdiction": None, "method": "No match", "llm_raw": response.content}
  
  
 def search_multiple_activities(queries, dataframes, vectorstores, use_llm=True, progress_callback=None):
@@ -332,11 +328,10 @@ def process_activities_with_rag(input_file, output_file, dataframes, vectorstore
     # ✅ Write final combined results in correct order
     final_df = pd.DataFrame([{
         "Activity Name": res.get("query"),
-        "Activity Code": res.get("activity_code"),  # ✅ ADDED
-        "Division": res.get("division"),
-        "Group": res.get("group"),
-        "Class": res.get("class"),
+        "Activity Code": res.get("activity_code"),
+        "Activity Description": res.get("activity_description"),
         "ISIC Description": res.get("isic_description"),
+        "Jurisdiction": res.get("jurisdiction"),
     } for res in all_results])
  
     final_df.to_excel(output_file, index=False)
@@ -458,11 +453,10 @@ def main():
         for res in results:
             st.subheader(res.get("activity") or "No match")
             st.write("**Query:**", res.get("query"))
-            st.write("**Activity Code:**", res.get("activity_code"))  # ✅ ADDED
-            st.write("**Division:**", res.get("division"))
-            st.write("**Group:**", res.get("group"))
-            st.write("**Class (Code):**", res.get("class"))
+            st.write("**Activity Code:**", res.get("activity_code"))
+            st.write("**Activity Description:**", res.get("activity_description"))
             st.write("**ISIC Description:**", res.get("isic_description"))
+            st.write("**Jurisdiction:**", res.get("jurisdiction"))
             if res.get("score") is not None:
                 st.write("**Score:**", res.get("score"))
             if res.get("reason"):
